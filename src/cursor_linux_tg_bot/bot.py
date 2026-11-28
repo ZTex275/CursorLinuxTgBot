@@ -41,6 +41,7 @@ from .runtime_settings import RuntimeSettings
 from .service_reload import BotReloader, augment_prompt
 from .stream_ui import deliver_streamed_reply
 from .textutil import extract_command_payload, format_queue_error, split_message, working_status
+from .topic_namer import TopicRegistry, build_topic_name
 from .voice_transcriber import VoiceTranscriber
 from .vk_bot import VkCursorBot
 
@@ -78,6 +79,7 @@ class TelegramCursorBot:
         self._reloader = BotReloader(config.workspace, config.service)
         self._vk_task: asyncio.Task[None] | None = None
         self._tg_app: Application | None = None
+        self._topics = TopicRegistry(config.sessions_dir.parent / "topics.json")
         store = queue_store or QueueStore(config.sessions_dir.parent / "queue")
         self._queue_store = store
         self._queue = MessageQueue(
@@ -246,6 +248,41 @@ class TelegramCursorBot:
         chat_id = update.effective_chat.id if update.effective_chat else 0
         return self._make_session_key(chat_id, self._thread_id(update))
 
+    async def _topic_project_name(self) -> str:
+        default = Path(self._config.workspace).name or "workspace"
+        try:
+            if await self._git.is_repo():
+                name = await self._git.repo_name()
+                if name:
+                    return name
+        except Exception:
+            logger.exception("failed to detect project name for topic title")
+        return default
+
+    async def _refresh_topic_title(
+        self,
+        chat_id: int,
+        thread_id: int | None,
+        change: str = "",
+    ) -> None:
+        if thread_id is None or thread_id == 1 or self._tg_app is None:
+            return
+        number = self._topics.number_for(chat_id, thread_id)
+        project = await self._topic_project_name()
+        name = build_topic_name(number, project, change)
+        try:
+            await self._tg_app.bot.edit_forum_topic(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                name=name,
+            )
+        except Exception as err:
+            if self._is_topic_gone(err):
+                return
+            logger.warning(
+                "failed to rename topic %s:%s: %s", chat_id, thread_id, err
+            )
+
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):
             await self._deny(update)
@@ -284,11 +321,14 @@ class TelegramCursorBot:
             )
             return
 
-        name = " ".join(context.args).strip() or time.strftime("Диалог %d.%m %H:%M")
-        name = name[:128]
+        project = await self._topic_project_name()
+        custom = " ".join(context.args).strip()
+        number = self._topics.reserve(chat.id)
+        name = build_topic_name(number, project, custom)
         try:
             topic = await context.bot.create_forum_topic(chat_id=chat.id, name=name)
         except Exception as err:
+            self._topics.release(chat.id, number)
             logger.exception("create forum topic failed")
             await update.message.reply_text(
                 f"❌ Не удалось создать топик: {err}\n"
@@ -296,6 +336,7 @@ class TelegramCursorBot:
             )
             return
 
+        self._topics.bind(chat.id, topic.message_thread_id, number)
         await self._sessions.reset_chat(self._make_session_key(chat.id, topic.message_thread_id))
         try:
             await context.bot.send_message(
@@ -979,7 +1020,9 @@ class TelegramCursorBot:
             initial_stage=initial_stage,
         )
 
-    async def _maybe_auto_commit(self, chat_id: int, user_text: str) -> str | None:
+    async def _maybe_auto_commit(
+        self, chat_id: int, user_text: str
+    ) -> tuple[str, str] | None:
         if not self._config.git.enabled or not self._config.git.auto_commit:
             return None
         if not await self._git.is_repo():
@@ -994,7 +1037,8 @@ class TelegramCursorBot:
         )
         result = await self._git.commit(message)
         if result.ok:
-            return await append_push_note(self._git, result.message, self._config.git)
+            note = await append_push_note(self._git, result.message, self._config.git)
+            return note, message
         logger.warning("auto-commit failed: %s", result.message)
         return None
 
@@ -1100,10 +1144,18 @@ class TelegramCursorBot:
                 initial_stage="Запуск агента",
             )
 
-            if final and not final.error and not final.cancelled and self._config.git.enabled:
-                commit_note = await self._maybe_auto_commit(chat_id, user_text)
-                if commit_note:
-                    await reply_text(f"📌 {commit_note}")
+            if final and not final.error and not final.cancelled:
+                change_hint = user_text
+                if self._config.git.enabled:
+                    committed = await self._maybe_auto_commit(chat_id, user_text)
+                    if committed:
+                        note, message = committed
+                        await reply_text(f"📌 {note}")
+                        prefix = self._config.git.commit_prefix.strip()
+                        if prefix and message.startswith(prefix):
+                            message = message[len(prefix):].strip()
+                        change_hint = message
+                await self._refresh_topic_title(chat_id, thread_id, change_hint)
 
             await self._reloader.maybe_restart_after_task(
                 git=self._git,

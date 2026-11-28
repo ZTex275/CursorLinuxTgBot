@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .config import GitConfig
 
@@ -163,6 +164,12 @@ class GitManager:
 
         sha = await self._head_sha()
         return GitCommitResult(True, f"Коммит {sha[:7]}: {message}", sha=sha)
+
+    async def repo_name(self) -> str | None:
+        code, stdout, _ = await self._git("rev-parse", "--show-toplevel")
+        if code != 0 or not stdout:
+            return None
+        return Path(stdout).name or None
 
     async def current_branch(self) -> str:
         if self._branch:
