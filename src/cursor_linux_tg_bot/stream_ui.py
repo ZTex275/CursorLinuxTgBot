@@ -34,8 +34,10 @@ async def deliver_streamed_reply(
     }
     final_item: RunUpdate | None = None
     stop_ticker = asyncio.Event()
+    last_edit_at = 0.0
 
     async def render_status() -> None:
+        nonlocal last_edit_at
         text = working_status(
             provider_label,
             task_started_at,
@@ -44,7 +46,11 @@ async def deliver_streamed_reply(
         )
         if text == progress["last_text"]:
             return
+        now = time.monotonic()
+        if last_edit_at and now - last_edit_at < stream_edit_interval_sec:
+            return
         progress["last_text"] = text
+        last_edit_at = now
         await edit_status(status_message_id, text)
 
     async def ticker() -> None:

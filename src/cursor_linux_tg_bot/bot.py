@@ -11,6 +11,7 @@ from pathlib import Path
 
 from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update
 from telegram.constants import ChatAction
+from telegram.error import RetryAfter
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
@@ -48,6 +49,28 @@ from .vk_bot import VkCursorBot
 logger = logging.getLogger(__name__)
 
 _SHELL_TIMEOUT_SEC = 120.0
+
+
+def _retry_after_seconds(err: RetryAfter) -> float:
+    raw = err.retry_after
+    if hasattr(raw, "total_seconds"):
+        return float(raw.total_seconds())
+    return float(raw)
+
+
+async def _send_with_retry(factory, *, attempts: int = 3):
+    """Run an awaitable factory, waiting out Telegram flood control limits."""
+    for attempt in range(attempts):
+        try:
+            return await factory()
+        except RetryAfter as err:
+            if attempt == attempts - 1:
+                raise
+            wait = _retry_after_seconds(err) + 1.0
+            logger.warning("Telegram flood control: retry in %.0fs", wait)
+            await asyncio.sleep(wait)
+
+
 _MAX_SHELL_OUTPUT = 20000
 _TOPIC_GONE_MARKERS = ("message thread not found", "topic_id_invalid", "topic not found")
 _TOPIC_PROBE_TEXT = "\u2060"
@@ -128,7 +151,7 @@ class TelegramCursorBot:
         if self._tg_app is not None:
             bot = self._tg_app.bot
             for chunk in split_message(text, self._config.bot.max_reply_length):
-                await bot.send_message(chat_id, chunk, message_thread_id=thread_id)
+                await _send_with_retry(lambda: bot.send_message(chat_id, chunk, message_thread_id=thread_id))
 
     @staticmethod
     def _is_topic_gone(err: BaseException) -> bool:
@@ -396,7 +419,7 @@ class TelegramCursorBot:
             lines.append(" | ".join(parts))
         lines.append("Удалить топик и очистить состояние: /topicdelete <id>")
         for chunk in split_message("\n".join(lines), self._config.bot.max_reply_length):
-            await update.message.reply_text(chunk)
+            await _send_with_retry(lambda: update.message.reply_text(chunk))
 
     async def cmd_topicdelete(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):
@@ -956,7 +979,7 @@ class TelegramCursorBot:
             return
         limit = self._config.bot.max_reply_length
         for chunk in split_message(text, limit):
-            await update.message.reply_text(chunk)
+            await _send_with_retry(lambda: update.message.reply_text(chunk))
 
     async def _stream_reply(
         self,
@@ -984,7 +1007,7 @@ class TelegramCursorBot:
 
             async def send_text(text: str) -> None:
                 for chunk in split_message(text, self._config.bot.max_reply_length):
-                    await bot.send_message(chat_id, chunk, message_thread_id=thread_id)
+                    await _send_with_retry(lambda: bot.send_message(chat_id, chunk, message_thread_id=thread_id))
 
         task_started_at = started_at if started_at is not None else time.monotonic()
         if status is None:
@@ -1002,7 +1025,7 @@ class TelegramCursorBot:
                 return None
 
         async def edit_status(_msg_id: str, text: str) -> None:
-            await status.edit_text(text)
+            await _send_with_retry(lambda: status.edit_text(text))
 
         async def delete_status(_msg_id: str) -> None:
             await status.delete()
@@ -1120,6 +1143,15 @@ class TelegramCursorBot:
                 else:
                     try:
                         await set_stage("Создаю git-чекпоинт")
+                        if await self._git.has_changes():
+                            salvage = GitManager.format_commit_message(
+                                "автосохранение изменений перед задачей",
+                                prefix=self._config.git.commit_prefix,
+                                max_length=self._config.git.max_commit_message_length,
+                            )
+                            saved = await self._git.commit(salvage)
+                            if saved.ok:
+                                logger.info("salvaged uncommitted changes: %s", saved.message)
                         checkpoint = await self._git.create_checkpoint(chat_key)
                         self._sessions.set_git_checkpoint(chat_key, checkpoint, user_text)
                         if self._reloader.enabled():
