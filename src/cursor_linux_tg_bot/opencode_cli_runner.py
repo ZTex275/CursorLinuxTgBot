@@ -28,17 +28,24 @@ _STATUS_LINE_RE = re.compile(r"^>\s+\S+\s+·\s+\S+$")
 _READ_CHUNK = 64 * 1024
 _ERROR_TAIL = 8000
 
-_LIMIT_ERROR_MARKERS = (
+# Только сообщения о реально исчерпанном дневном/бесплатном лимите.
+# Временные ограничения (rate limit, 429, too many requests) сюда не входят:
+# их нельзя показывать как «лимит исчерпан» и из-за них нельзя останавливать задачу.
+_DAILY_LIMIT_MARKERS = (
     "free usage limit",
     "free usage exceeded",
+    "daily usage limit",
+    "daily limit reached",
     "usage limit reached",
     "usage limit exceeded",
-    "quota exceeded",
     "insufficient quota",
     "insufficient credits",
-    "credit balance",
-    "rate limit reached",
+    "quota exceeded",
+)
+_TRANSIENT_LIMIT_MARKERS = (
+    "rate limit",
     "too many requests",
+    "429",
 )
 _LIMIT_ERROR_MESSAGE = (
     "Бесплатный лимит OpenCode исчерпан, задача не выполнена.\n"
@@ -47,9 +54,37 @@ _LIMIT_ERROR_MESSAGE = (
 )
 
 
-def _is_limit_error(text: str) -> bool:
+def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     lowered = (text or "").lower()
-    return any(marker in lowered for marker in _LIMIT_ERROR_MARKERS)
+    return any(marker in lowered for marker in markers)
+
+
+def _is_daily_limit_error(text: str) -> bool:
+    return _contains_any(text, _DAILY_LIMIT_MARKERS)
+
+
+def _is_transient_limit_error(text: str) -> bool:
+    if _is_daily_limit_error(text):
+        return False
+    return _contains_any(text, _TRANSIENT_LIMIT_MARKERS)
+
+
+def _plain_output(raw: str) -> str:
+    """Оставляет только строки, не являющиеся JSON-событиями.
+
+    В JSON-режиме текст ответа модели и вывод инструментов находятся внутри
+    JSON-строк. Если искать маркеры лимита по всему буферу, обычный текст
+    задачи (например, чтение файла со словами «too many requests») ложно
+    принимается за ошибку лимита. Поэтому проверяем только «сырые» строки,
+    которые OpenCode печатает вне JSON.
+    """
+    lines: list[str] = []
+    for line in raw.split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("{"):
+            continue
+        lines.append(stripped)
+    return "\n".join(lines)
 
 
 def _strip_ansi(text: str) -> str:
@@ -425,8 +460,14 @@ class OpenCodeCliSessionManager:
 
                 # OpenCode при исчерпании лимита печатает ошибку, но процесс
                 # может не завершиться и висеть без вывода. Ловим это сразу,
-                # не дожидаясь таймаута.
-                if _is_limit_error(raw_buffer[-_ERROR_TAIL:]):
+                # не дожидаясь таймаута. В JSON-режиме смотрим только строки
+                # вне JSON, чтобы текст задачи не давал ложных срабатываний.
+                limit_source = (
+                    _plain_output(raw_buffer[-_ERROR_TAIL:])
+                    if parser is not None
+                    else _strip_ansi(raw_buffer[-_ERROR_TAIL:])
+                )
+                if _is_daily_limit_error(limit_source):
                     proc.kill()
                     await proc.wait()
                     yield RunUpdate(text="", done=True, error=_LIMIT_ERROR_MESSAGE)
@@ -455,7 +496,7 @@ class OpenCodeCliSessionManager:
                         # поэтому не ждём его завершения.
                         proc.kill()
                         await proc.wait()
-                        if _is_limit_error(parser.error):
+                        if _is_daily_limit_error(parser.error):
                             yield RunUpdate(
                                 text=parser.final_text(),
                                 done=True,
@@ -476,7 +517,7 @@ class OpenCodeCliSessionManager:
                 if parser.error:
                     proc.kill()
                     await proc.wait()
-                    if _is_limit_error(parser.error):
+                    if _is_daily_limit_error(parser.error):
                         yield RunUpdate(
                             text=parser.final_text(),
                             done=True,
@@ -511,7 +552,7 @@ class OpenCodeCliSessionManager:
                 )
                 return
             if parser.error:
-                if _is_limit_error(parser.error):
+                if _is_daily_limit_error(parser.error):
                     yield RunUpdate(text=final_text, done=True, error=_LIMIT_ERROR_MESSAGE)
                 else:
                     yield RunUpdate(
@@ -522,7 +563,7 @@ class OpenCodeCliSessionManager:
                 return
             if code != 0:
                 reason = _strip_ansi(raw_buffer)[-_ERROR_TAIL:]
-                if _is_limit_error(reason):
+                if _is_daily_limit_error(reason):
                     yield RunUpdate(text=final_text, done=True, error=_LIMIT_ERROR_MESSAGE)
                 else:
                     yield RunUpdate(
@@ -539,7 +580,7 @@ class OpenCodeCliSessionManager:
             yield RunUpdate(text=cleaned or "Остановлено.", done=True, cancelled=True)
             return
 
-        if _is_limit_error(raw_buffer):
+        if code != 0 and _is_daily_limit_error(_clean_opencode_output(raw_buffer)):
             yield RunUpdate(text="", done=True, error=_LIMIT_ERROR_MESSAGE)
             return
 
@@ -568,23 +609,51 @@ class OpenCodeCliSessionManager:
         messages.append({"role": "user", "content": prompt})
 
         full_prompt = self._build_prompt(messages[:-1], prompt)
-        buffer = ""
-        final_text = ""
+        max_attempts = 3
 
-        yield RunUpdate(text="", done=False, stage="Запускаю OpenCode")
-        async for item in self._run_opencode(chat_id, full_prompt, mode=effective_mode):
-            if isinstance(item, RunUpdate):
-                if item.error or item.cancelled:
+        for attempt in range(1, max_attempts + 1):
+            buffer = ""
+            final_text = ""
+            retry_error: str | None = None
+
+            yield RunUpdate(text="", done=False, stage="Запускаю OpenCode")
+            async for item in self._run_opencode(chat_id, full_prompt, mode=effective_mode):
+                if isinstance(item, RunUpdate):
+                    if item.error or item.cancelled:
+                        # Временный лимит (rate limit/429) — не повод останавливать
+                        # задачу и уж тем более писать, что дневной лимит исчерпан.
+                        if (
+                            item.error
+                            and not item.cancelled
+                            and _is_transient_limit_error(item.error)
+                            and attempt < max_attempts
+                        ):
+                            retry_error = item.error
+                            break
+                        yield item
+                        return
+                    if item.text and not item.done:
+                        buffer = item.text
                     yield item
-                    return
-                if item.text and not item.done:
-                    buffer = item.text
-                yield item
-            else:
-                final_text = item
+                else:
+                    final_text = item
 
-        final_text = (final_text or buffer).strip() or "Готово."
-        messages.append({"role": "assistant", "content": final_text})
-        session.messages = messages
-        self._sessions.save(chat_id, session)
-        yield RunUpdate(text=final_text, done=True)
+            if retry_error is not None:
+                delay = 5.0 * attempt
+                yield RunUpdate(
+                    text="",
+                    done=False,
+                    stage=(
+                        "Временный лимит OpenCode, "
+                        f"повтор через {delay:.0f}с ({attempt + 1}/{max_attempts})"
+                    ),
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            final_text = (final_text or buffer).strip() or "Готово."
+            messages.append({"role": "assistant", "content": final_text})
+            session.messages = messages
+            self._sessions.save(chat_id, session)
+            yield RunUpdate(text=final_text, done=True)
+            return
