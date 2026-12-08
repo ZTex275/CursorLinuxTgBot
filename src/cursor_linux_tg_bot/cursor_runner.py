@@ -22,6 +22,7 @@ from .context_compact import (
 from .git_manager import GitCheckpoint
 from .session_store import ChatKey, ChatSession, SessionStore
 from .textutil import stage_from_sdk_message
+from .topic_namer import project_from_tool
 
 logger = logging.getLogger(__name__)
 
@@ -355,11 +356,22 @@ class CursorSessionManager:
             stage_info = stage_from_sdk_message(message)
             if stage_info:
                 current_stage, current_detail = stage_info
+                project_info = (
+                    project_from_tool(
+                        str(getattr(message, "name", "") or ""),
+                        getattr(message, "args", None),
+                        self._cursor.workspace,
+                    )
+                    if getattr(message, "type", None) == "tool_call"
+                    else None
+                )
                 yield RunUpdate(
                     text=buffer,
                     done=False,
                     stage=current_stage,
                     detail=current_detail,
+                    project=project_info[0] if project_info else None,
+                    project_write=project_info[1] if project_info else False,
                 )
 
             if message.type != "assistant":

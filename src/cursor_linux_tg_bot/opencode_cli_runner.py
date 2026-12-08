@@ -16,6 +16,7 @@ from .git_manager import GitCheckpoint
 from .platform import is_binary_available, is_windows, resolve_binary, workspace_access_hint
 from .session_store import ChatKey, ChatSession, SessionStore
 from .textutil import stage_from_tool_call
+from .topic_namer import project_from_tool
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +164,8 @@ class _OpenCodeJsonParser:
     попадает только последний шаг с reason == "stop".
     """
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: str | Path) -> None:
+        self._workspace = workspace
         self._step_texts: list[str] = []
         self._steps: list[tuple[str, str]] = []
         self._error: str | None = None
@@ -226,7 +228,17 @@ class _OpenCodeJsonParser:
         elif not detail:
             detail = title or None
 
-        return RunUpdate(text="", stage=stage, detail=detail)
+        project_info = project_from_tool(tool, state.get("input"), self._workspace)
+        project = project_info[0] if project_info else None
+        project_write = project_info[1] if project_info else False
+
+        return RunUpdate(
+            text="",
+            stage=stage,
+            detail=detail,
+            project=project,
+            project_write=project_write,
+        )
 
     def _commit_step(self, reason: str) -> None:
         if not self._step_texts:
@@ -421,7 +433,7 @@ class OpenCodeCliSessionManager:
         self._active_procs[chat_id] = proc
 
         timeout = max(self._config.timeout_sec, 30.0)
-        parser = _OpenCodeJsonParser() if self._config.json_events else None
+        parser = _OpenCodeJsonParser(self._workspace) if self._config.json_events else None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         raw_buffer = ""
         line_buffer = ""

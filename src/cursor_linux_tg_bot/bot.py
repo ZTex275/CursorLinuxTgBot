@@ -195,6 +195,7 @@ class TelegramCursorBot:
             await self._sessions.reset_chat(key)
         except Exception:
             logger.exception("failed to reset session for topic %s", key)
+        self._topics.forget(chat_id, thread_id)
         logger.info("Server state for topic %s cleared (queued messages: %d)", key, removed)
 
     async def _probe_topic(self, bot, chat_id: int, thread_id: int) -> bool | None:
@@ -271,7 +272,22 @@ class TelegramCursorBot:
         chat_id = update.effective_chat.id if update.effective_chat else 0
         return self._make_session_key(chat_id, self._thread_id(update))
 
-    async def _topic_project_name(self) -> str:
+    async def _topic_project_name(
+        self,
+        chat_id: int | None = None,
+        thread_id: int | None = None,
+        project: str | None = None,
+    ) -> str:
+        if project:
+            return project
+        if chat_id is not None and thread_id is not None:
+            stored = self._topics.project_for(chat_id, thread_id)
+            if stored:
+                return stored
+        if chat_id is not None:
+            last = self._topics.last_project(chat_id)
+            if last:
+                return last
         default = Path(self._config.workspace).name or "workspace"
         try:
             if await self._git.is_repo():
@@ -287,12 +303,13 @@ class TelegramCursorBot:
         chat_id: int,
         thread_id: int | None,
         change: str = "",
+        project: str | None = None,
     ) -> None:
         if thread_id is None or thread_id == 1 or self._tg_app is None:
             return
         number = self._topics.number_for(chat_id, thread_id)
-        project = await self._topic_project_name()
-        name = build_topic_name(number, project, change)
+        project_name = await self._topic_project_name(chat_id, thread_id, project)
+        name = build_topic_name(number, project_name, change)
         try:
             await self._tg_app.bot.edit_forum_topic(
                 chat_id=chat_id,
@@ -344,7 +361,7 @@ class TelegramCursorBot:
             )
             return
 
-        project = await self._topic_project_name()
+        project = await self._topic_project_name(chat.id)
         custom = " ".join(context.args).strip()
         number = self._topics.reserve(chat.id)
         name = build_topic_name(number, project, custom)
@@ -360,6 +377,7 @@ class TelegramCursorBot:
             return
 
         self._topics.bind(chat.id, topic.message_thread_id, number)
+        self._topics.set_project(chat.id, topic.message_thread_id, project)
         await self._sessions.reset_chat(self._make_session_key(chat.id, topic.message_thread_id))
         try:
             await context.bot.send_message(
@@ -1165,10 +1183,22 @@ class TelegramCursorBot:
 
             await send_typing()
             await set_stage("Запуск агента")
-            stream = self._sessions.run_prompt(chat_key, prompt, mode=self._config.mode)
+            last_project: str | None = None
+            last_write_project: str | None = None
+            raw_stream = self._sessions.run_prompt(chat_key, prompt, mode=self._config.mode)
+
+            async def tracked_stream():
+                nonlocal last_project, last_write_project
+                async for item in raw_stream:
+                    if item.project:
+                        last_project = item.project
+                        if item.project_write:
+                            last_write_project = item.project
+                    yield item
+
             final = await self._stream_reply(
                 update,
-                stream,
+                tracked_stream(),
                 chat_id=chat_id,
                 thread_id=thread_id,
                 status=status,
@@ -1187,7 +1217,12 @@ class TelegramCursorBot:
                         if prefix and message.startswith(prefix):
                             message = message[len(prefix):].strip()
                         change_hint = message
-                await self._refresh_topic_title(chat_id, thread_id, change_hint)
+                topic_project = last_write_project or last_project
+                if topic_project and thread_id is not None and thread_id != 1:
+                    self._topics.set_project(chat_id, thread_id, topic_project)
+                await self._refresh_topic_title(
+                    chat_id, thread_id, change_hint, project=topic_project
+                )
 
             await self._reloader.maybe_restart_after_task(
                 git=self._git,

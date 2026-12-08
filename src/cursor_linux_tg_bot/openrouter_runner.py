@@ -15,6 +15,7 @@ from .config import OpenRouterConfig
 from .session_store import ChatKey, ChatSession, SessionStore
 from .platform import shell_tool_description, shell_tool_param_description, workspace_access_hint
 from .textutil import stage_from_tool_call
+from .topic_namer import project_from_tool
 
 logger = logging.getLogger(__name__)
 
@@ -466,11 +467,16 @@ class OpenRouterSessionManager:
                         yield RunUpdate(text=buffer.strip() or "Остановлено.", done=True, cancelled=True)
                         return
                     stage, detail = stage_from_tool_call(call.name, call.arguments)
+                    project_info = project_from_tool(
+                        call.name, call.arguments, self._workspace
+                    )
                     yield RunUpdate(
                         text=buffer,
                         done=False,
                         stage=stage,
                         detail=detail,
+                        project=project_info[0] if project_info else None,
+                        project_write=project_info[1] if project_info else False,
                     )
                     result = await self._execute_tool(chat_id, call)
                     messages.append(

@@ -16,6 +16,8 @@ class RunUpdate:
     cancelled: bool = False
     stage: str | None = None
     detail: str | None = None
+    project: str | None = None
+    project_write: bool = False
 
 
 class AgentSessionManager(Protocol):
