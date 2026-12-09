@@ -10,6 +10,7 @@ from cursor_sdk import AgentOptions, AsyncAgent, AsyncClient, CursorAgentError, 
 from cursor_sdk.errors import AgentNotFoundError, InternalServerError, NetworkError, NotFoundError
 
 from .agent_base import RunUpdate
+from .attachments import with_attachment_note
 from .config import CursorConfig
 from .context_compact import (
     is_compactable_run_error,
@@ -418,12 +419,14 @@ class CursorSessionManager:
         prompt: str,
         *,
         mode: str | None = None,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate]:
         session = self._sessions.load(chat_id)
         if needs_compaction(session, self._cursor):
             yield RunUpdate(text="", done=False, stage="Сжимаю контекст сессии")
 
         effective_prompt = await self._prepare_prompt(chat_id, prompt)
+        effective_prompt = with_attachment_note(effective_prompt, attachments)
 
         for compact_attempt in range(2):
             run = None

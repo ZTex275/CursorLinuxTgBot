@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .queue_store import QueueStore
@@ -11,7 +12,7 @@ from .queue_store import QueueStore
 logger = logging.getLogger(__name__)
 
 ChatKey = int | str
-ProcessFn = Callable[[Any, str], Awaitable[None]]
+ProcessFn = Callable[[Any, str, list[Path]], Awaitable[None]]
 NotifyErrorFn = Callable[[Any, BaseException], Awaitable[None]]
 PayloadFactory = Callable[[dict[str, Any]], Any]
 
@@ -21,6 +22,7 @@ class QueuedMessage:
     payload: Any
     user_text: str
     store_id: str | None = None
+    attachments: list[Path] = field(default_factory=list)
 
 
 class MessageQueue:
@@ -95,17 +97,29 @@ class MessageQueue:
         *,
         running: bool = False,
         persist_meta: dict[str, Any] | None = None,
+        attachments: list[Path] | None = None,
     ) -> str | None:
         """Add message to queue. Returns user-facing status or None if starts next."""
         queue = self._get_queue(chat_id)
         if queue.full():
             return f"Очередь переполнена (макс. {self._max_size}). Дождитесь выполнения."
 
+        attachment_list = [Path(path) for path in (attachments or [])]
         store_id: str | None = None
         if self._store is not None and persist_meta is not None:
-            store_id = self._store.add(self._queue_name, chat_id, user_text, persist_meta)
+            meta = dict(persist_meta)
+            if attachment_list:
+                meta["attachments"] = [str(path) for path in attachment_list]
+            store_id = self._store.add(self._queue_name, chat_id, user_text, meta)
 
-        await queue.put(QueuedMessage(payload=payload, user_text=user_text, store_id=store_id))
+        await queue.put(
+            QueuedMessage(
+                payload=payload,
+                user_text=user_text,
+                store_id=store_id,
+                attachments=attachment_list,
+            )
+        )
         self._ensure_worker(chat_id)
 
         ahead = queue.qsize() - 1 + (1 if running else 0)
@@ -144,7 +158,16 @@ class MessageQueue:
                 break
 
             await queue.put(
-                QueuedMessage(payload=payload, user_text=item.user_text, store_id=item.id)
+                QueuedMessage(
+                    payload=payload,
+                    user_text=item.user_text,
+                    store_id=item.id,
+                    attachments=[
+                        Path(path)
+                        for path in (item.meta.get("attachments") or [])
+                        if str(path).strip()
+                    ],
+                )
             )
             self._ensure_worker(item.chat_id)
             restored += 1
@@ -160,7 +183,7 @@ class MessageQueue:
         while True:
             item = await queue.get()
             try:
-                await self._handler(item.payload, item.user_text)
+                await self._handler(item.payload, item.user_text, item.attachments)
             except Exception as err:
                 logger.exception("queued message failed chat_id=%s", chat_id)
                 if self._on_error is not None:

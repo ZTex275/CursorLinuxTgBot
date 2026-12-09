@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from .agent_base import RunUpdate
+from .attachments import with_attachment_note
 from .config import OpenRouterCliConfig
 from .git_manager import GitCheckpoint
 from .platform import is_binary_available, resolve_binary, workspace_access_hint
@@ -252,15 +253,17 @@ class OpenRouterCliSessionManager:
         prompt: str,
         *,
         mode: str | None = None,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate]:
         effective_mode = mode or self._config.mode
         session = self._sessions.load(chat_id)
         messages = list(session.messages or [])
         if not messages:
             messages = [self._system_message(mode=effective_mode)]
-        messages.append({"role": "user", "content": prompt})
+        prompt_with_note = with_attachment_note(prompt, attachments)
+        messages.append({"role": "user", "content": prompt_with_note})
 
-        full_prompt = self._build_prompt(messages[:-1], prompt)
+        full_prompt = self._build_prompt(messages[:-1], prompt_with_note)
         buffer = ""
         final_text = ""
 

@@ -702,7 +702,12 @@ class VkCursorBot:
             initial_stage=initial_stage,
         )
 
-    async def _process_user_message(self, peer_id: int, user_text: str) -> None:
+    async def _process_user_message(
+        self,
+        peer_id: int,
+        user_text: str,
+        attachments: list[Path] | None = None,
+    ) -> None:
         chat_key = self._chat_key(peer_id)
         started_at = time.monotonic()
         status_id = await self._send(
@@ -753,7 +758,12 @@ class VkCursorBot:
                 start_sha = await self._reloader.snapshot_sha(self._git)
 
             await set_stage("Запуск агента")
-            stream = self._sessions.run_prompt(chat_key, prompt, mode=self._config.mode)
+            stream = self._sessions.run_prompt(
+                chat_key,
+                prompt,
+                mode=self._config.mode,
+                attachments=attachments,
+            )
             final = await self._stream_reply(
                 peer_id,
                 stream,

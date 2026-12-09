@@ -165,6 +165,12 @@ class FilesConfig:
 
 
 @dataclass
+class ImagesConfig:
+    enabled: bool = True
+    max_mb: float = 20.0
+
+
+@dataclass
 class BotConfig:
     welcome_message: str
     system_prefix: str
@@ -173,6 +179,7 @@ class BotConfig:
     max_queue_size: int = 100
     voice: VoiceConfig = field(default_factory=VoiceConfig)
     files: FilesConfig = field(default_factory=FilesConfig)
+    images: ImagesConfig = field(default_factory=ImagesConfig)
 
 
 @dataclass
@@ -419,6 +426,7 @@ def load_config(path: str | Path) -> AppConfig:
     opencode_cli = data.get("opencode_cli", {}) or {}
     bot = data.get("bot", {})
     bot_files = bot.get("files", {}) or {}
+    bot_images = bot.get("images", {}) or {}
     git = data.get("git", {})
     service = data.get("service", {}) or {}
 
@@ -546,6 +554,10 @@ def load_config(path: str | Path) -> AppConfig:
                 max_download_mb=float(bot_files.get("max_download_mb", 50.0)),
                 max_view_bytes=int(bot_files.get("max_view_bytes", 200_000)),
                 max_list_entries=int(bot_files.get("max_list_entries", 300)),
+            ),
+            images=ImagesConfig(
+                enabled=bool(bot_images.get("enabled", True)),
+                max_mb=float(bot_images.get("max_mb", 20.0)),
             ),
         ),
         git=GitConfig(

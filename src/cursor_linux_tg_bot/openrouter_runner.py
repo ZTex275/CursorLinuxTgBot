@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from .agent_base import RunUpdate
+from .attachments import content_to_text, user_content_with_images
 from .config import OpenRouterConfig
 from .session_store import ChatKey, ChatSession, SessionStore
 from .platform import shell_tool_description, shell_tool_param_description, workspace_access_hint
@@ -397,12 +398,23 @@ class OpenRouterSessionManager:
             ]
         messages.append(message)
 
+    def _messages_for_storage(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        stored: list[dict[str, Any]] = []
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                message = dict(message)
+                message["content"] = content_to_text(content)
+            stored.append(message)
+        return stored
+
     async def run_prompt(
         self,
         chat_id: ChatKey,
         prompt: str,
         *,
         mode: str | None = None,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate]:
         effective_mode = mode or self._config.mode
         use_tools = effective_mode == "agent"
@@ -411,7 +423,9 @@ class OpenRouterSessionManager:
         messages = list(session.messages or [])
         if not messages:
             messages = [self._system_message()]
-        messages.append({"role": "user", "content": prompt})
+        messages.append(
+            {"role": "user", "content": user_content_with_images(prompt, attachments)}
+        )
 
         buffer = ""
         self._active_chats.add(chat_id)
@@ -450,7 +464,7 @@ class OpenRouterSessionManager:
                 buffer = final_result.content
                 if not final_result.tool_calls:
                     messages.append({"role": "assistant", "content": final_result.content or buffer})
-                    session.messages = messages
+                    session.messages = self._messages_for_storage(messages)
                     self._sessions.save(chat_id, session)
                     final_text = (final_result.content or buffer).strip() or "Готово."
                     yield RunUpdate(text=final_text, done=True)
@@ -492,7 +506,7 @@ class OpenRouterSessionManager:
                 done=True,
                 error=f"Превышен лимит шагов инструментов ({max_rounds}).",
             )
-            session.messages = messages
+            session.messages = self._messages_for_storage(messages)
             self._sessions.save(chat_id, session)
         finally:
             self._active_chats.discard(chat_id)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from typing import AsyncIterator, Protocol
 
 from .git_manager import GitCheckpoint
@@ -48,6 +49,7 @@ class AgentSessionManager(Protocol):
         prompt: str,
         *,
         mode: str | None = None,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate]: ...
 
     async def cancel_active(self, chat_id: ChatKey) -> bool: ...

@@ -17,6 +17,7 @@ from telegram.request import HTTPXRequest
 
 from .agent_base import RunUpdate
 from .agent_factory import create_session_manager
+from .attachments import is_image_filename, is_image_mime
 from .config import BOT_COMMANDS, AppConfig, commands_help_text, load_config, provider_status_text
 from .file_transfer import (
     FileTransferError,
@@ -27,6 +28,7 @@ from .file_transfer import (
     parse_transfer_command,
     read_file_preview,
     resolve_upload_target,
+    sanitize_filename,
     validate_download,
 )
 from .git_helpers import append_push_note, format_commit_reply
@@ -727,14 +729,16 @@ class TelegramCursorBot:
             "/upload <каталог на сервере>\n\n"
             "Например: /upload /var/log\n"
             "Если указать путь с расширением (`/upload src/data.txt`), файл будет сохранён под этим именем.\n"
-            "Без пути файл попадёт в корень workspace."
+            "Без пути файл попадёт в корень workspace.\n\n"
+            "Фотографию или изображение можно отправить без /upload — "
+            "тогда бот передаст её агенту вместе с подписью."
         )
 
     async def on_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):
             await self._deny(update)
             return
-        if not update.message or not await self._files_enabled(update):
+        if not update.message:
             return
 
         message = update.message
@@ -744,7 +748,16 @@ class TelegramCursorBot:
             return
 
         caption = (message.caption or "").strip()
-        if not is_upload_command(caption):
+        if is_upload_command(caption):
+            if not await self._files_enabled(update):
+                return
+            await self._save_uploaded_file(message, context, caption)
+            return
+
+        image_document = document is not None and (
+            is_image_mime(document.mime_type) or is_image_filename(document.file_name)
+        )
+        if photo is None and not image_document:
             await message.reply_text(
                 "Чтобы сохранить файл на сервере, добавьте к нему подпись:\n"
                 "/upload <каталог>\n"
@@ -752,7 +765,37 @@ class TelegramCursorBot:
             )
             return
 
-        _, raw = parse_transfer_command(caption)
+        if not self._config.bot.images.enabled:
+            await message.reply_text(
+                "Отправка изображений агенту отключена в config.yaml "
+                "(bot.images.enabled)."
+            )
+            return
+
+        try:
+            target = await self._save_telegram_image(message, context)
+        except FileTransferError as err:
+            await message.reply_text(f"❌ {err}")
+            return
+        except Exception as err:
+            logger.exception("telegram image download failed")
+            await message.reply_text(f"❌ Не удалось получить изображение: {err}")
+            return
+
+        user_text = caption or (
+            "Пользователь прислал изображение без текста. "
+            "Посмотри его и опиши, что на нём."
+        )
+        await self._enqueue_text(update, user_text, attachments=[target])
+
+    async def _save_uploaded_file(
+        self,
+        message,
+        context: ContextTypes.DEFAULT_TYPE,
+        caption: str,
+    ) -> None:
+        document = message.document
+        photo = message.photo[-1] if message.photo else None
         if document is not None:
             file_id = document.file_id
             file_size = document.file_size or 0
@@ -763,6 +806,7 @@ class TelegramCursorBot:
             file_size = photo.file_size or 0
             filename = f"photo_{photo.file_unique_id}.jpg"
 
+        _, raw = parse_transfer_command(caption)
         try:
             check_upload_size(file_size, self._config.bot.files)
             target = resolve_upload_target(
@@ -792,6 +836,55 @@ class TelegramCursorBot:
         await message.reply_text(
             f"✅ Сохранено: {target}\nРазмер: {format_size(size)}"
         )
+
+    def _attachments_dir(self, chat_key: ChatKey) -> Path:
+        safe = str(chat_key).replace(":", "_").replace("/", "_")
+        directory = self._config.sessions_dir.parent / "attachments" / safe
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    async def _save_telegram_image(
+        self, message, context: ContextTypes.DEFAULT_TYPE
+    ) -> Path:
+        images = self._config.bot.images
+        document = message.document
+        photo = message.photo[-1] if message.photo else None
+        if photo is not None:
+            file_id = photo.file_id
+            file_size = photo.file_size or 0
+            filename = f"photo_{photo.file_unique_id}.jpg"
+        else:
+            assert document is not None
+            file_id = document.file_id
+            file_size = document.file_size or 0
+            filename = sanitize_filename(
+                document.file_name or f"image_{document.file_unique_id}",
+                "image.jpg",
+            )
+
+        limit = int(images.max_mb * 1024 * 1024)
+        if file_size and file_size > limit:
+            raise FileTransferError(
+                f"Изображение слишком большое: {format_size(file_size)} "
+                f"(лимит {format_size(limit)})."
+            )
+
+        chat_key = self._make_session_key(
+            message.chat_id, message.message_thread_id
+        )
+        directory = self._attachments_dir(chat_key)
+        target = directory / f"{int(time.time() * 1000)}_{filename}"
+
+        tg_file = await context.bot.get_file(file_id)
+        await tg_file.download_to_drive(custom_path=str(target))
+        size = target.stat().st_size
+        if size > limit:
+            target.unlink(missing_ok=True)
+            raise FileTransferError(
+                f"Изображение слишком большое: {format_size(size)} "
+                f"(лимит {format_size(limit)})."
+            )
+        return target
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):
@@ -1084,7 +1177,10 @@ class TelegramCursorBot:
         return None
 
     async def _process_user_message(
-        self, payload: Update | int | _RestoredMessage, user_text: str
+        self,
+        payload: Update | int | _RestoredMessage,
+        user_text: str,
+        attachments: list[Path] | None = None,
     ) -> None:
         thread_id: int | None = None
         if isinstance(payload, Update):
@@ -1185,7 +1281,12 @@ class TelegramCursorBot:
             await set_stage("Запуск агента")
             last_project: str | None = None
             last_write_project: str | None = None
-            raw_stream = self._sessions.run_prompt(chat_key, prompt, mode=self._config.mode)
+            raw_stream = self._sessions.run_prompt(
+                chat_key,
+                prompt,
+                mode=self._config.mode,
+                attachments=attachments,
+            )
 
             async def tracked_stream():
                 nonlocal last_project, last_write_project
@@ -1231,7 +1332,12 @@ class TelegramCursorBot:
                 notify=reply_text,
             )
 
-    async def _enqueue_text(self, update: Update, user_text: str) -> None:
+    async def _enqueue_text(
+        self,
+        update: Update,
+        user_text: str,
+        attachments: list[Path] | None = None,
+    ) -> None:
         if not update.message:
             return
 
@@ -1249,6 +1355,7 @@ class TelegramCursorBot:
                 "chat_id": chat_id,
                 "thread_id": thread_id,
             },
+            attachments=attachments,
         )
         if status:
             await update.message.reply_text(status)

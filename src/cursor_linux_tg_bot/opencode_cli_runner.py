@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from .agent_base import RunUpdate
+from .attachments import with_attachment_note
 from .config import OpenCodeCliConfig
 from .git_manager import GitCheckpoint
 from .platform import is_binary_available, is_windows, resolve_binary, workspace_access_hint
@@ -390,7 +391,13 @@ class OpenCodeCliSessionManager:
         parts.append(f"[user]\n{prompt}")
         return "\n\n".join(parts)
 
-    def _run_command(self, prompt: str, *, mode: str) -> list[str]:
+    def _run_command(
+        self,
+        prompt: str,
+        *,
+        mode: str,
+        attachments: list[Path] | None = None,
+    ) -> list[str]:
         cmd = [self._binary, "run"]
 
         # Флаг --standalone относится к `opencode serve`, у `opencode run` его нет.
@@ -408,6 +415,8 @@ class OpenCodeCliSessionManager:
             cmd.extend(["--agent", agent])
 
         cmd.extend(self._config.extra_args)
+        for path in attachments or []:
+            cmd.extend(["--file", str(path)])
         cmd.append(prompt)
         if is_windows() and self._binary.lower().endswith((".cmd", ".bat")):
             return ["cmd.exe", "/c", *cmd]
@@ -419,8 +428,9 @@ class OpenCodeCliSessionManager:
         prompt: str,
         *,
         mode: str,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate | str]:
-        cmd = self._run_command(prompt, mode=mode)
+        cmd = self._run_command(prompt, mode=mode, attachments=attachments)
         logger.debug("opencode command: %s", " ".join(cmd[:4] + ["…"] if len(cmd) > 4 else cmd))
 
         proc = await asyncio.create_subprocess_exec(
@@ -612,15 +622,17 @@ class OpenCodeCliSessionManager:
         prompt: str,
         *,
         mode: str | None = None,
+        attachments: list[Path] | None = None,
     ) -> AsyncIterator[RunUpdate]:
         effective_mode = mode or self._config.mode
         session = self._sessions.load(chat_id)
         messages = list(session.messages or [])
         if not messages:
             messages = [self._system_message(mode=effective_mode)]
-        messages.append({"role": "user", "content": prompt})
+        prompt_with_note = with_attachment_note(prompt, attachments)
+        messages.append({"role": "user", "content": prompt_with_note})
 
-        full_prompt = self._build_prompt(messages[:-1], prompt)
+        full_prompt = self._build_prompt(messages[:-1], prompt_with_note)
         max_attempts = 3
 
         for attempt in range(1, max_attempts + 1):
@@ -629,7 +641,9 @@ class OpenCodeCliSessionManager:
             retry_error: str | None = None
 
             yield RunUpdate(text="", done=False, stage="Запускаю OpenCode")
-            async for item in self._run_opencode(chat_id, full_prompt, mode=effective_mode):
+            async for item in self._run_opencode(
+                chat_id, full_prompt, mode=effective_mode, attachments=attachments
+            ):
                 if isinstance(item, RunUpdate):
                     if item.error or item.cancelled:
                         # Временный лимит (rate limit/429) — не повод останавливать
