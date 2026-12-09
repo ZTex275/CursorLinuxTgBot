@@ -25,6 +25,22 @@ class QueuedMessage:
     attachments: list[Path] = field(default_factory=list)
 
 
+def _cleanup_files(paths: list[Path]) -> None:
+    """Удаляет временные вложения после обработки сообщения."""
+    parents: set[Path] = set()
+    for path in paths:
+        try:
+            Path(path).unlink(missing_ok=True)
+            parents.add(Path(path).parent)
+        except OSError:
+            logger.warning("failed to remove attachment %s", path)
+    for parent in parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+
+
 class MessageQueue:
     """Per-chat FIFO queue: messages are processed one at a time.
 
@@ -74,6 +90,7 @@ class MessageQueue:
                 break
             if item.store_id and self._store is not None:
                 self._store.remove(item.store_id)
+            _cleanup_files(item.attachments)
             queue.task_done()
             removed += 1
         return removed
@@ -102,6 +119,7 @@ class MessageQueue:
         """Add message to queue. Returns user-facing status or None if starts next."""
         queue = self._get_queue(chat_id)
         if queue.full():
+            _cleanup_files([Path(path) for path in (attachments or [])])
             return f"Очередь переполнена (макс. {self._max_size}). Дождитесь выполнения."
 
         attachment_list = [Path(path) for path in (attachments or [])]
@@ -165,7 +183,7 @@ class MessageQueue:
                     attachments=[
                         Path(path)
                         for path in (item.meta.get("attachments") or [])
-                        if str(path).strip()
+                        if str(path).strip() and Path(path).exists()
                     ],
                 )
             )
@@ -194,6 +212,7 @@ class MessageQueue:
             finally:
                 if item.store_id and self._store is not None:
                     self._store.remove(item.store_id)
+                _cleanup_files(item.attachments)
                 queue.task_done()
 
             if queue.empty():
