@@ -12,6 +12,51 @@ EditTextFn = Callable[[str, str], Awaitable[None]]
 DeleteFn = Callable[[str], Awaitable[None]]
 
 
+def _utf16_len(text: str) -> int:
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if _utf16_len(text) <= limit:
+        return text
+    budget = max(0, limit - 1)
+    used = 0
+    out: list[str] = []
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > budget:
+            break
+        used += width
+        out.append(ch)
+    return "".join(out) + "…"
+
+
+def _tail(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    used = 0
+    out: list[str] = []
+    for ch in reversed(text):
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        used += width
+        out.append(ch)
+    return "".join(reversed(out))
+
+
+def _clip_error(text: str, limit: int) -> str:
+    if limit <= 0 or _utf16_len(text) <= limit:
+        return _truncate(text, limit)
+    marker = "\n…\n"
+    budget = max(0, limit - _utf16_len(marker))
+    head_budget = budget // 2
+    tail_budget = budget - head_budget
+    return f"{_truncate(text, head_budget)}{marker}{_tail(text, tail_budget)}"
+
+
 async def deliver_streamed_reply(
     stream: AsyncIterator[RunUpdate],
     *,
@@ -38,11 +83,14 @@ async def deliver_streamed_reply(
 
     async def render_status() -> None:
         nonlocal last_edit_at
-        text = working_status(
-            provider_label,
-            task_started_at,
-            progress["stage"],
-            progress["detail"],
+        text = _truncate(
+            working_status(
+                provider_label,
+                task_started_at,
+                progress["stage"],
+                progress["detail"],
+            ),
+            max_reply_length,
         )
         if text == progress["last_text"]:
             return
@@ -88,7 +136,24 @@ async def deliver_streamed_reply(
                 return final_item
 
             if item.error:
-                await edit_status(status_message_id, f"❌ {item.error}\n\n⛔ Остановлено")
+                error_text = (
+                    "❌ "
+                    + _clip_error(str(item.error), max(0, max_reply_length - 20))
+                    + "\n\n⛔ Остановлено"
+                )
+                try:
+                    await send_text(error_text)
+                    try:
+                        await delete_status(status_message_id)
+                    except Exception:
+                        pass
+                except Exception:
+                    try:
+                        await edit_status(
+                            status_message_id, _truncate(error_text, max_reply_length)
+                        )
+                    except Exception:
+                        pass
                 return final_item
 
             if item.done:
