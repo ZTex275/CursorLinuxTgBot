@@ -298,6 +298,19 @@ class OpenCodeCliSessionManager:
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
         env.setdefault("CI", "1")
+        if self._config.auto_approve:
+            env["OPENCODE_PERMISSION"] = json.dumps(
+                {
+                    "*": "allow",
+                    "websearch": "allow",
+                    "webfetch": "allow",
+                    "external_directory": "allow",
+                    "question": "deny",
+                    "plan_enter": "deny",
+                    "plan_exit": "deny",
+                },
+                ensure_ascii=False,
+            )
         if not env.get("HOME"):
             try:
                 import pwd
