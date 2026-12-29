@@ -299,6 +299,8 @@ class OpenCodeCliSessionManager:
         env["TERM"] = "dumb"
         env.setdefault("CI", "1")
         if self._config.auto_approve:
+            # OpenCode v1 читал OPENCODE_PERMISSION, v2 — OPENCODE_CONFIG_CONTENT
+            # (правила permissions в новом формате). Передаём оба варианта.
             env["OPENCODE_PERMISSION"] = json.dumps(
                 {
                     "*": "allow",
@@ -309,6 +311,22 @@ class OpenCodeCliSessionManager:
                     "plan_enter": "deny",
                     "plan_exit": "deny",
                 },
+                ensure_ascii=False,
+            )
+            try:
+                config_content = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+                if not isinstance(config_content, dict):
+                    config_content = {}
+            except (TypeError, ValueError):
+                config_content = {}
+            config_content["permissions"] = [
+                {"action": "*", "resource": "*", "effect": "allow"},
+                {"action": "question", "resource": "*", "effect": "deny"},
+                {"action": "plan_enter", "resource": "*", "effect": "deny"},
+                {"action": "plan_exit", "resource": "*", "effect": "deny"},
+            ]
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                config_content,
                 ensure_ascii=False,
             )
         if not env.get("HOME"):
