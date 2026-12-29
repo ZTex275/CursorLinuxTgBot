@@ -5,6 +5,8 @@
   },
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" },
-    { "action": "question", "resource": "*", "effect": "deny" }
+    { "action": "question", "resource": "*", "effect": "deny" },
+    { "action": "plan_enter", "resource": "*", "effect": "deny" },
+    { "action": "plan_exit", "resource": "*", "effect": "deny" }
   ]
 }

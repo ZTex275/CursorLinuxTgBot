@@ -319,6 +319,10 @@ class OpenCodeCliSessionManager:
                     config_content = {}
             except (TypeError, ValueError):
                 config_content = {}
+            # Провайдер веб-поиска должен быть задан заранее, иначе v2 показывает
+            # неинтерактивную форму «Web Search» и обрывает выполнение.
+            if not config_content.get("websearch"):
+                config_content["websearch"] = {"provider": "tinyfish"}
             config_content["permissions"] = [
                 {"action": "*", "resource": "*", "effect": "allow"},
                 {"action": "question", "resource": "*", "effect": "deny"},
@@ -431,7 +435,10 @@ class OpenCodeCliSessionManager:
     ) -> list[str]:
         cmd = [self._binary, "run"]
 
-        # Флаг --standalone относится к `opencode serve`, у `opencode run` его нет.
+        # Отдельный сервер на запуск: гарантирует применение env-конфигурации
+        # (permissions/websearch) и не зависит от давно запущенного общего сервера.
+        if self._config.standalone:
+            cmd.append("--standalone")
         if self._config.auto_approve:
             cmd.append("--auto")
         if self._config.archived:
