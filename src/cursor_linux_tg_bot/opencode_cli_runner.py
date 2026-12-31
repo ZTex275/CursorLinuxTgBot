@@ -435,10 +435,8 @@ class OpenCodeCliSessionManager:
     ) -> list[str]:
         cmd = [self._binary, "run"]
 
-        # Отдельный сервер на запуск: гарантирует применение env-конфигурации
-        # (permissions/websearch) и не зависит от давно запущенного общего сервера.
-        if self._config.standalone:
-            cmd.append("--standalone")
+        # Флаг --standalone относится к `opencode serve`, у `opencode run` его нет.
+        # Env-конфигурация (permissions/websearch) применяется и без него.
         if self._config.auto_approve:
             cmd.append("--auto")
         if self._config.archived:

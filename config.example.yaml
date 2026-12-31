@@ -69,7 +69,7 @@ opencode_cli:
   # agent: build                         # агент для mode: agent
   plan_agent: plan                       # агент для mode: plan
   auto_approve: true                     # --auto: разрешать запросы прав без подтверждения
-  standalone: true                       # отдельный сервер на запуск (--standalone), env-конфиг применяется всегда
+  standalone: true                       # зарезервировано (для `opencode run` флаг не нужен)
   archived: false                        # true = не показывать сессии в списке OpenCode
   timeout_sec: 1800                      # таймаут без вывода
   json_events: true                      # --format json: прогресс по инструментам во время работы
