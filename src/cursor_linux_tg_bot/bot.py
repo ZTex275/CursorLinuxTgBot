@@ -1031,9 +1031,17 @@ class TelegramCursorBot:
         if not self._config.git.github_token:
             await update.message.reply_text("Задайте git.github_token: ${GITHUB_TOKEN} в config.yaml и .env")
             return
+        start_sha = await self._reloader.snapshot_sha(self._git) if self._reloader.enabled() else None
         result = await self._git.pull()
         prefix = "✅" if result.ok else "❌"
         await update.message.reply_text(f"{prefix} {result.message}")
+        if result.ok:
+            message = update.message
+
+            async def notify(text: str) -> None:
+                await message.reply_text(text)
+
+            await self._reloader.restart_after_pull(git=self._git, start_sha=start_sha, notify=notify)
 
     async def cmd_queue(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):

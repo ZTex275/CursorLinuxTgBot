@@ -84,6 +84,28 @@ class BotReloader:
             pip_on_reload=self._cfg.pip_on_reload,
         )
 
+    async def restart_after_pull(
+        self,
+        *,
+        git: GitManager,
+        start_sha: str | None,
+        notify: Callable[[str], Awaitable[None]],
+    ) -> None:
+        if not self.enabled():
+            return
+
+        changed = await self.changed_bot_files(git, start_sha) if start_sha else []
+        if not await self._service_managed():
+            logger.warning(
+                "После /pull сервис %s не найден — перезапуск пропущен",
+                self._cfg.service_name,
+            )
+            await notify("Git обновлён. Перезапустите сервис вручную, чтобы применить изменения.")
+            return
+
+        await notify("Перезапуск бота через несколько секунд для применения изменений.")
+        self.schedule_restart(pip_install=self.needs_pip_install(changed))
+
     async def maybe_restart_after_task(
         self,
         *,

@@ -359,9 +359,16 @@ class VkCursorBot:
         if not self._config.git.github_token:
             await self._send(peer_id, "Задайте git.github_token: ${GITHUB_TOKEN} в config.yaml и .env")
             return
+        start_sha = await self._reloader.snapshot_sha(self._git) if self._reloader.enabled() else None
         result = await self._git.pull()
         prefix = "✅" if result.ok else "❌"
         await self._send(peer_id, f"{prefix} {result.message}")
+        if result.ok:
+            await self._reloader.restart_after_pull(
+                git=self._git,
+                start_sha=start_sha,
+                notify=lambda text: self._send(peer_id, text),
+            )
 
     async def _cmd_undo(self, peer_id: int) -> None:
         if not self._config.git.enabled:
