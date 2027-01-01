@@ -56,6 +56,10 @@ _LIMIT_ERROR_MESSAGE = (
 )
 
 
+def _limit_error_update(text: str = "") -> RunUpdate:
+    return RunUpdate(text=text, done=True, error=_LIMIT_ERROR_MESSAGE, limit_exceeded=True)
+
+
 def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     lowered = (text or "").lower()
     return any(marker in lowered for marker in markers)
@@ -528,7 +532,7 @@ class OpenCodeCliSessionManager:
                 if _is_daily_limit_error(limit_source):
                     proc.kill()
                     await proc.wait()
-                    yield RunUpdate(text="", done=True, error=_LIMIT_ERROR_MESSAGE)
+                    yield _limit_error_update()
                     return
 
                 if parser is None:
@@ -555,11 +559,7 @@ class OpenCodeCliSessionManager:
                         proc.kill()
                         await proc.wait()
                         if _is_daily_limit_error(parser.error):
-                            yield RunUpdate(
-                                text=parser.final_text(),
-                                done=True,
-                                error=_LIMIT_ERROR_MESSAGE,
-                            )
+                            yield _limit_error_update(parser.final_text())
                         else:
                             yield RunUpdate(
                                 text=parser.final_text(),
@@ -576,11 +576,7 @@ class OpenCodeCliSessionManager:
                     proc.kill()
                     await proc.wait()
                     if _is_daily_limit_error(parser.error):
-                        yield RunUpdate(
-                            text=parser.final_text(),
-                            done=True,
-                            error=_LIMIT_ERROR_MESSAGE,
-                        )
+                        yield _limit_error_update(parser.final_text())
                     else:
                         yield RunUpdate(
                             text=parser.final_text(),
@@ -611,7 +607,7 @@ class OpenCodeCliSessionManager:
                 return
             if parser.error:
                 if _is_daily_limit_error(parser.error):
-                    yield RunUpdate(text=final_text, done=True, error=_LIMIT_ERROR_MESSAGE)
+                    yield _limit_error_update(final_text)
                 else:
                     yield RunUpdate(
                         text=final_text,
@@ -622,7 +618,7 @@ class OpenCodeCliSessionManager:
             if code != 0:
                 reason = _strip_ansi(raw_buffer)[-_ERROR_TAIL:]
                 if _is_daily_limit_error(reason):
-                    yield RunUpdate(text=final_text, done=True, error=_LIMIT_ERROR_MESSAGE)
+                    yield _limit_error_update(final_text)
                 else:
                     yield RunUpdate(
                         text=final_text,
@@ -639,7 +635,7 @@ class OpenCodeCliSessionManager:
             return
 
         if code != 0 and _is_daily_limit_error(_clean_opencode_output(raw_buffer)):
-            yield RunUpdate(text="", done=True, error=_LIMIT_ERROR_MESSAGE)
+            yield _limit_error_update()
             return
 
         if code != 0 and not cleaned:

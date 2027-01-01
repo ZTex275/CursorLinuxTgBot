@@ -69,6 +69,7 @@ async def deliver_streamed_reply(
     status_message_id: str,
     started_at: float | None = None,
     initial_stage: str | None = "Запуск агента",
+    send_error: Callable[[str, RunUpdate], Awaitable[None]] | None = None,
 ) -> RunUpdate | None:
     """Во время работы — статус с этапом и таймером; финал — полный ответ с «✅ Готово»."""
     task_started_at = started_at if started_at is not None else time.monotonic()
@@ -142,7 +143,10 @@ async def deliver_streamed_reply(
                     + "\n\n⛔ Остановлено"
                 )
                 try:
-                    await send_text(error_text)
+                    if send_error is not None:
+                        await send_error(error_text, final_item)
+                    else:
+                        await send_text(error_text)
                     try:
                         await delete_status(status_message_id)
                     except Exception:

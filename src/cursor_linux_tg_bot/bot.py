@@ -6,13 +6,28 @@ import logging
 import os
 import textwrap
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatAction
 from telegram.error import RetryAfter
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 from .agent_base import RunUpdate
@@ -35,6 +50,7 @@ from .git_helpers import append_push_note, format_commit_reply
 from .git_manager import GitManager
 from .message_queue import ChatKey, MessageQueue
 from .queue_store import QueueStore
+from .resume_store import ResumeStore
 from .model_catalog import list_models
 from .model_switch import switch_model
 from .network import enable_ipv4_only, telegram_transport
@@ -107,6 +123,7 @@ class TelegramCursorBot:
         self._topics = TopicRegistry(config.sessions_dir.parent / "topics.json")
         store = queue_store or QueueStore(config.sessions_dir.parent / "queue")
         self._queue_store = store
+        self._resume_store = ResumeStore(config.sessions_dir.parent / "resume")
         self._queue = MessageQueue(
             max_size=config.bot.max_queue_size,
             store=store,
@@ -197,6 +214,10 @@ class TelegramCursorBot:
             await self._sessions.reset_chat(key)
         except Exception:
             logger.exception("failed to reset session for topic %s", key)
+        try:
+            self._resume_store.clear_chat(chat_id, thread_id)
+        except Exception:
+            logger.exception("failed to clear pending resume tasks for topic %s", key)
         self._topics.forget(chat_id, thread_id)
         logger.info("Server state for topic %s cleared (queued messages: %d)", key, removed)
 
@@ -339,8 +360,71 @@ class TelegramCursorBot:
             return
         chat_key = self._session_key(update)
         await self._sessions.reset_chat(chat_key)
+        chat_id = update.effective_chat.id if update.effective_chat else 0
+        self._resume_store.clear_chat(chat_id, self._thread_id(update))
         if update.message:
             await update.message.reply_text(f"Новая сессия {self._config.provider_label}. История и git-чекпоинт сброшены.")
+
+    async def on_resume_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        if not await self._authorized(update):
+            try:
+                await query.answer("Доступ запрещён.", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        data = query.data or ""
+        task_id = data.split(":", 1)[1] if ":" in data else ""
+        message = query.message
+        if message is not None:
+            chat_id = message.chat_id
+        elif update.effective_chat is not None:
+            chat_id = update.effective_chat.id
+        else:
+            chat_id = 0
+        task = self._resume_store.take(task_id, chat_id=chat_id)
+        if task is None:
+            try:
+                await query.answer("Задача уже продолжена или кнопка устарела.", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        try:
+            await query.answer("Продолжаю задачу…")
+        except Exception:
+            pass
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        chat_key = self._make_session_key(task.chat_id, task.thread_id)
+        lock = self._sessions.lock_for(chat_key)
+        status = await self._queue.enqueue(
+            chat_key,
+            _RestoredMessage(task.chat_id, task.thread_id),
+            task.user_text,
+            running=lock.locked(),
+            persist_meta={
+                "type": "telegram",
+                "chat_id": task.chat_id,
+                "thread_id": task.thread_id,
+            },
+            attachments=[Path(path) for path in task.attachments],
+        )
+        if status and self._tg_app is not None:
+            bot = self._tg_app.bot
+            await _send_with_retry(
+                lambda: bot.send_message(
+                    task.chat_id,
+                    status,
+                    message_thread_id=task.thread_id,
+                )
+            )
 
     async def cmd_topic(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._authorized(update):
@@ -1102,6 +1186,7 @@ class TelegramCursorBot:
         status=None,
         started_at: float | None = None,
         initial_stage: str | None = "Запуск агента",
+        send_error: Callable[[str, RunUpdate], Awaitable[None]] | None = None,
     ) -> RunUpdate | None:
         if update is not None:
             if not update.message:
@@ -1152,6 +1237,7 @@ class TelegramCursorBot:
             status_message_id=str(status.message_id),
             started_at=task_started_at,
             initial_stage=initial_stage,
+            send_error=send_error,
         )
 
     async def _maybe_auto_commit(
@@ -1297,6 +1383,49 @@ class TelegramCursorBot:
                             last_write_project = item.project
                     yield item
 
+            async def send_error(text: str, item: RunUpdate) -> None:
+                reply_markup = None
+                if item.limit_exceeded:
+                    try:
+                        task_id = self._resume_store.add(
+                            chat_id,
+                            thread_id,
+                            user_text,
+                            attachments,
+                        )
+                        reply_markup = InlineKeyboardMarkup(
+                            [
+                                [
+                                    InlineKeyboardButton(
+                                        "Продолжить",
+                                        callback_data=f"resume:{task_id}",
+                                    )
+                                ]
+                            ]
+                        )
+                    except Exception:
+                        logger.exception("failed to save pending resume task")
+
+                if update is not None and update.message is not None:
+                    await _send_with_retry(
+                        lambda: update.message.reply_text(
+                            text,
+                            reply_markup=reply_markup,
+                        )
+                    )
+                elif self._tg_app is not None:
+                    bot = self._tg_app.bot
+                    await _send_with_retry(
+                        lambda: bot.send_message(
+                            chat_id,
+                            text,
+                            message_thread_id=thread_id,
+                            reply_markup=reply_markup,
+                        )
+                    )
+                else:
+                    await reply_text(text)
+
             final = await self._stream_reply(
                 update,
                 tracked_stream(),
@@ -1305,6 +1434,7 @@ class TelegramCursorBot:
                 status=status,
                 started_at=started_at,
                 initial_stage="Запуск агента",
+                send_error=send_error,
             )
 
             if final and not final.error and not final.cancelled:
@@ -1502,6 +1632,7 @@ class TelegramCursorBot:
         app.add_handler(CommandHandler(["cat", "view"], self.cmd_cat))
         app.add_handler(CommandHandler(["download", "get", "dl"], self.cmd_download))
         app.add_handler(CommandHandler(["upload", "put"], self.cmd_upload))
+        app.add_handler(CallbackQueryHandler(self.on_resume_callback, pattern=r"^resume:"))
         app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, self.on_file))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_message))
         app.add_handler(MessageHandler(filters.VOICE, self.on_voice))

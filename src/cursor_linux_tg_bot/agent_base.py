@@ -19,6 +19,7 @@ class RunUpdate:
     detail: str | None = None
     project: str | None = None
     project_write: bool = False
+    limit_exceeded: bool = False
 
 
 class AgentSessionManager(Protocol):
