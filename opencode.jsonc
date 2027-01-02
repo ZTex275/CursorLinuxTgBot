@@ -3,10 +3,10 @@
   "websearch": {
     "provider": "tinyfish"
   },
-  "permissions": [
-    { "action": "*", "resource": "*", "effect": "allow" },
-    { "action": "question", "resource": "*", "effect": "deny" },
-    { "action": "plan_enter", "resource": "*", "effect": "deny" },
-    { "action": "plan_exit", "resource": "*", "effect": "deny" }
-  ]
+  "permission": {
+    "*": "allow",
+    "question": "deny",
+    "plan_enter": "deny",
+    "plan_exit": "deny"
+  }
 }

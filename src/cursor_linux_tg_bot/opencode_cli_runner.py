@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import AsyncIterator
@@ -284,6 +285,7 @@ class OpenCodeCliSessionManager:
         self._binary = resolve_binary(config.binary)
         self._active_procs: dict[ChatKey, asyncio.subprocess.Process] = {}
         self._cancelled: set[ChatKey] = set()
+        self._cli_v2: bool | None = None
 
     async def start(self) -> None:
         if not is_binary_available(self._binary):
@@ -297,14 +299,41 @@ class OpenCodeCliSessionManager:
     async def stop(self) -> None:
         return
 
+    def _is_v2_cli(self) -> bool:
+        if self._cli_v2 is not None:
+            return self._cli_v2
+        is_v2 = True
+        try:
+            completed = subprocess.run(
+                [self._binary, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            text = f"{completed.stdout} {completed.stderr}".strip()
+            match = re.search(r"(\d+)\.(\d+)", text)
+            if match:
+                is_v2 = int(match.group(1)) >= 2
+            elif "v2" in text.lower():
+                is_v2 = True
+            elif "v1" in text.lower():
+                is_v2 = False
+        except Exception:
+            logger.debug("failed to detect opencode version", exc_info=True)
+        self._cli_v2 = is_v2
+        return is_v2
+
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
         env.setdefault("CI", "1")
         if self._config.auto_approve:
-            # OpenCode v1 читал OPENCODE_PERMISSION, v2 — OPENCODE_CONFIG_CONTENT
-            # (правила permissions в новом формате). Передаём оба варианта.
+            # OpenCode v1 читает OPENCODE_PERMISSION и понимает только V1-поле
+            # permission; массив permissions в v1 даёт ошибку «V2 permissions
+            # are not supported». OpenCode v2 использует OPENCODE_CONFIG_CONTENT
+            # с новым массивом permissions.
             env["OPENCODE_PERMISSION"] = json.dumps(
                 {
                     "*": "allow",
@@ -323,16 +352,28 @@ class OpenCodeCliSessionManager:
                     config_content = {}
             except (TypeError, ValueError):
                 config_content = {}
-            # Провайдер веб-поиска должен быть задан заранее, иначе v2 показывает
-            # неинтерактивную форму «Web Search» и обрывает выполнение.
-            if not config_content.get("websearch"):
-                config_content["websearch"] = {"provider": "tinyfish"}
-            config_content["permissions"] = [
-                {"action": "*", "resource": "*", "effect": "allow"},
-                {"action": "question", "resource": "*", "effect": "deny"},
-                {"action": "plan_enter", "resource": "*", "effect": "deny"},
-                {"action": "plan_exit", "resource": "*", "effect": "deny"},
-            ]
+            if self._is_v2_cli():
+                # Провайдер веб-поиска должен быть задан заранее, иначе v2
+                # показывает неинтерактивную форму «Web Search» и обрывает
+                # выполнение.
+                if not config_content.get("websearch"):
+                    config_content["websearch"] = {"provider": "tinyfish"}
+                config_content.pop("permission", None)
+                config_content["permissions"] = [
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "question", "resource": "*", "effect": "deny"},
+                    {"action": "plan_enter", "resource": "*", "effect": "deny"},
+                    {"action": "plan_exit", "resource": "*", "effect": "deny"},
+                ]
+            else:
+                # Убираем возможный V2-формат, унаследованный из окружения.
+                config_content.pop("permissions", None)
+                config_content["permission"] = {
+                    "*": "allow",
+                    "question": "deny",
+                    "plan_enter": "deny",
+                    "plan_exit": "deny",
+                }
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
                 config_content,
                 ensure_ascii=False,
